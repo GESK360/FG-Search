@@ -480,10 +480,12 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 trait TestStoreExt {
     fn tap_parse(self, parsed: models::ParsedPrgFile) -> search_engine::IndexedFileEntry;
 }
 
+#[cfg(test)]
 impl TestStoreExt for index_store::IndexStore {
     fn tap_parse(self, parsed: models::ParsedPrgFile) -> search_engine::IndexedFileEntry {
         let path = parsed.meta.path.clone();

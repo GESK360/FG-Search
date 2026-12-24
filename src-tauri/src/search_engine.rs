@@ -9,6 +9,7 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct CachedBlock {
+    #[allow(dead_code)]
     pub block_order: i64,
     pub entity_uuid: Option<String>,
     pub kind: BlockKind,
