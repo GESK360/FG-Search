@@ -1,5 +1,5 @@
 use crate::models::{BlockKind, FormatKind, IndexStatus, IndexedFileMeta, ParsedPrgFile, SourceKind};
-use crate::prg_parser::{file_timestamps_and_size, parse_prg_file};
+use crate::prg_parser::{compute_live_file_stamp, parse_prg_file, LiveFileStamp};
 use crate::search_engine::{CachedBlock, IndexedFileEntry};
 use rayon::prelude::*;
 use rusqlite::{params, Connection};
@@ -47,6 +47,8 @@ pub struct IndexStore {
     pub db_path: PathBuf,
     db_lock: Mutex<()>,
     pub memory: RwLock<Vec<IndexedFileEntry>>,
+    pub stamps: RwLock<HashMap<String, LiveFileStamp>>,
+    pub stamp_sigs: RwLock<HashMap<String, String>>,
     pub roots: RwLock<Vec<String>>,
     pub indexing: Arc<std::sync::atomic::AtomicBool>,
     pub last_indexed_ms: RwLock<i64>,
@@ -60,7 +62,7 @@ impl IndexStore {
         let conn = Self::open_conn(&db_path)?;
         Self::init_schema(&conn)?;
         let roots = Self::load_or_seed_roots(&conn)?;
-        let entries = Self::load_memory_from_db(&conn)?;
+        let (entries, stamp_sigs) = Self::load_memory_from_db(&conn)?;
         drop(conn);
 
         Ok(Self {
@@ -68,6 +70,8 @@ impl IndexStore {
             db_path,
             db_lock: Mutex::new(()),
             memory: RwLock::new(entries),
+            stamps: RwLock::new(HashMap::new()),
+            stamp_sigs: RwLock::new(stamp_sigs),
             roots: RwLock::new(roots),
             indexing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_indexed_ms: RwLock::new(0),
@@ -113,7 +117,8 @@ impl IndexStore {
               entity_count     INTEGER NOT NULL,
               pen_stroke_count INTEGER NOT NULL,
               attachment_count INTEGER NOT NULL,
-              text_char_count  INTEGER NOT NULL
+              text_char_count  INTEGER NOT NULL,
+              stamp_sig        TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS blocks (
@@ -135,7 +140,22 @@ impl IndexStore {
             );
             ",
         )
-        .map_err(|e| format!("初始化索引数据库 Schema 失败: {e}"))
+        .map_err(|e| format!("初始化索引数据库 Schema 失败: {e}"))?;
+
+        let has_stamp_sig: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name = 'stamp_sig')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_stamp_sig {
+            let _ = conn.execute(
+                "ALTER TABLE files ADD COLUMN stamp_sig TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+        }
+        Ok(())
     }
 
     fn load_or_seed_roots(conn: &Connection) -> Result<Vec<String>, String> {
@@ -163,8 +183,11 @@ impl IndexStore {
         Ok(defaults)
     }
 
-    fn load_memory_from_db(conn: &Connection) -> Result<Vec<IndexedFileEntry>, String> {
+    fn load_memory_from_db(
+        conn: &Connection,
+    ) -> Result<(Vec<IndexedFileEntry>, HashMap<String, String>), String> {
         let mut meta_map: HashMap<String, IndexedFileEntry> = HashMap::new();
+        let mut stamp_sigs: HashMap<String, String> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
         {
@@ -172,7 +195,7 @@ impl IndexStore {
                 .prepare(
                     "SELECT path, dir_path, title, doc_id, format_version, format_kind, source_kind,
                             size_bytes, mtime_ms, ctime_ms, entity_count, pen_stroke_count,
-                            attachment_count, text_char_count
+                            attachment_count, text_char_count, stamp_sig
                      FROM files
                      ORDER BY mtime_ms DESC",
                 )
@@ -193,26 +216,33 @@ impl IndexStore {
                     let pen_stroke_count: i64 = r.get(11)?;
                     let attachment_count: i64 = r.get(12)?;
                     let text_char_count: i64 = r.get(13)?;
-                    Ok(IndexedFileMeta {
-                        path,
-                        dir_path,
-                        title,
-                        doc_id,
-                        format_version,
-                        format_kind,
-                        source_kind,
-                        size_bytes,
-                        mtime_ms,
-                        ctime_ms,
-                        entity_count,
-                        pen_stroke_count,
-                        attachment_count,
-                        text_char_count,
-                    })
+                    let stamp_sig: String = r.get::<_, String>(14).unwrap_or_default();
+                    Ok((
+                        IndexedFileMeta {
+                            path,
+                            dir_path,
+                            title,
+                            doc_id,
+                            format_version,
+                            format_kind,
+                            source_kind,
+                            size_bytes,
+                            mtime_ms,
+                            ctime_ms,
+                            entity_count,
+                            pen_stroke_count,
+                            attachment_count,
+                            text_char_count,
+                        },
+                        stamp_sig,
+                    ))
                 })
                 .map_err(|e| format!("遍历索引文件失败: {e}"))?;
-            for meta in rows.flatten() {
+            for (meta, sig) in rows.flatten() {
                 let key = meta.path.clone();
+                if !sig.is_empty() {
+                    stamp_sigs.insert(normalize_path_key(&key), sig);
+                }
                 let title_lower = meta.title.to_lowercase();
                 let dir_lower = meta.dir_path.to_lowercase();
                 order.push(key.clone());
@@ -268,7 +298,7 @@ impl IndexStore {
             .into_iter()
             .filter_map(|k| meta_map.remove(&k))
             .collect();
-        Ok(entries)
+        Ok((entries, stamp_sigs))
     }
 
     pub fn get_roots(&self) -> Vec<String> {
@@ -361,7 +391,11 @@ impl IndexStore {
         }
     }
 
-    fn write_entry_tx(tx: &rusqlite::Transaction<'_>, parsed: &ParsedPrgFile) -> Result<(), String> {
+    fn write_entry_tx(
+        tx: &rusqlite::Transaction<'_>,
+        parsed: &ParsedPrgFile,
+        stamp_sig: &str,
+    ) -> Result<(), String> {
         let m = &parsed.meta;
         tx.execute("DELETE FROM blocks_fts WHERE file_path = ?1", params![&m.path])
             .map_err(|e| e.to_string())?;
@@ -371,8 +405,8 @@ impl IndexStore {
             "INSERT OR REPLACE INTO files (
                 path, dir_path, title, doc_id, format_version, format_kind, source_kind,
                 size_bytes, mtime_ms, ctime_ms, entity_count, pen_stroke_count,
-                attachment_count, text_char_count
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                attachment_count, text_char_count, stamp_sig
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 &m.path,
                 &m.dir_path,
@@ -388,6 +422,7 @@ impl IndexStore {
                 m.pen_stroke_count,
                 m.attachment_count,
                 m.text_char_count,
+                stamp_sig,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -433,7 +468,7 @@ impl IndexStore {
 
     fn sync_roots_inner(&self, full: bool) -> Result<IndexStatus, String> {
         let roots = self.get_roots();
-        let mut disk_files: HashMap<String, (PathBuf, u64, i64)> = HashMap::new();
+        let mut disk_files: HashMap<String, (PathBuf, LiveFileStamp, String)> = HashMap::new();
         for root in &roots {
             let root_path = Path::new(root);
             if !root_path.exists() {
@@ -452,52 +487,60 @@ impl IndexStore {
                 if !is_prg {
                     continue;
                 }
-                let (size, mtime, _) = file_timestamps_and_size(p);
+                let stamp = compute_live_file_stamp(p);
+                let sig = stamp.signature();
                 let key = normalize_path_key(&p.to_string_lossy());
-                disk_files.insert(key, (p.to_path_buf(), size, mtime));
+                disk_files.insert(key, (p.to_path_buf(), stamp, sig));
             }
         }
 
-        let existing_meta: HashMap<String, (String, u64, i64)> = if full {
+        let existing_paths: HashMap<String, String> = if full {
             HashMap::new()
         } else {
             self.memory
                 .read()
                 .map(|mem| {
                     mem.iter()
-                        .map(|e| {
-                            (
-                                normalize_path_key(&e.meta.path),
-                                (e.meta.path.clone(), e.meta.size_bytes, e.meta.mtime_ms),
-                            )
-                        })
+                        .map(|e| (normalize_path_key(&e.meta.path), e.meta.path.clone()))
                         .collect()
                 })
                 .unwrap_or_default()
         };
 
-        let mut to_parse: Vec<PathBuf> = Vec::new();
-        for (key, (path, size, mtime)) in &disk_files {
-            match existing_meta.get(key) {
-                Some((_, old_size, old_mtime)) if *old_size == *size && *old_mtime == *mtime => {}
-                _ => to_parse.push(path.clone()),
+        let existing_sigs: HashMap<String, String> = if full {
+            HashMap::new()
+        } else {
+            self.stamp_sigs
+                .read()
+                .map(|m| m.clone())
+                .unwrap_or_default()
+        };
+
+        let mut to_parse: Vec<(PathBuf, LiveFileStamp, String)> = Vec::new();
+        for (key, (path, stamp, sig)) in &disk_files {
+            match existing_sigs.get(key) {
+                Some(old_sig) if old_sig == sig && existing_paths.contains_key(key) => {}
+                _ => to_parse.push((path.clone(), stamp.clone(), sig.clone())),
             }
         }
 
         let mut to_remove: Vec<String> = Vec::new();
-        if full {
-            // 全量重建时清空所有旧记录
-        } else {
-            for (key, (orig_path, _, _)) in &existing_meta {
+        if !full {
+            for (key, orig_path) in &existing_paths {
                 if !disk_files.contains_key(key) {
                     to_remove.push(orig_path.clone());
                 }
             }
         }
 
-        let parsed_results: Vec<ParsedPrgFile> = to_parse
+        // 先计算变更前指纹，再解析，避免解析期间恰好发生新写入而被误标为最新
+        let parsed_results: Vec<(ParsedPrgFile, LiveFileStamp, String)> = to_parse
             .par_iter()
-            .filter_map(|p| parse_prg_file(p).ok())
+            .filter_map(|(p, stamp, sig)| {
+                parse_prg_file(p)
+                    .ok()
+                    .map(|parsed| (parsed, stamp.clone(), sig.clone()))
+            })
             .collect();
 
         if full || !parsed_results.is_empty() || !to_remove.is_empty() {
@@ -515,30 +558,69 @@ impl IndexStore {
                         .map_err(|e| e.to_string())?;
                 }
             }
-            for parsed in &parsed_results {
-                Self::write_entry_tx(&tx, parsed)?;
+            for (parsed, _, sig) in &parsed_results {
+                Self::write_entry_tx(&tx, parsed, sig)?;
             }
             tx.commit().map_err(|e| e.to_string())?;
 
-            // 更新内存热索引
+            // 更新内存热索引与指纹缓存
+            if let Ok(mut stamps) = self.stamps.write() {
+                if full {
+                    stamps.clear();
+                    for (_, stamp, _) in &parsed_results {
+                        let _ = stamp;
+                    }
+                    for (key, (_, stamp, _)) in &disk_files {
+                        stamps.insert(key.clone(), stamp.clone());
+                    }
+                } else {
+                    for rm in &to_remove {
+                        stamps.remove(&normalize_path_key(rm));
+                    }
+                    for (parsed, stamp, _) in &parsed_results {
+                        stamps.insert(normalize_path_key(&parsed.meta.path), stamp.clone());
+                    }
+                }
+            }
+            if let Ok(mut sigs) = self.stamp_sigs.write() {
+                if full {
+                    sigs.clear();
+                    for (parsed, _, sig) in &parsed_results {
+                        sigs.insert(normalize_path_key(&parsed.meta.path), sig.clone());
+                    }
+                } else {
+                    for rm in &to_remove {
+                        sigs.remove(&normalize_path_key(rm));
+                    }
+                    for (parsed, _, sig) in &parsed_results {
+                        sigs.insert(normalize_path_key(&parsed.meta.path), sig.clone());
+                    }
+                }
+            }
             if let Ok(mut mem) = self.memory.write() {
                 if full {
                     mem.clear();
-                    for p in parsed_results {
+                    for (p, _, _) in parsed_results {
                         mem.push(Self::parsed_to_entry(p));
                     }
                 } else {
                     let mut remove_keys: HashSet<String> =
                         to_remove.iter().map(|s| normalize_path_key(s)).collect();
-                    for p in &parsed_results {
+                    for (p, _, _) in &parsed_results {
                         remove_keys.insert(normalize_path_key(&p.meta.path));
                     }
                     mem.retain(|e| !remove_keys.contains(&normalize_path_key(&e.meta.path)));
-                    for p in parsed_results {
+                    for (p, _, _) in parsed_results {
                         mem.push(Self::parsed_to_entry(p));
                     }
                 }
                 mem.sort_by(|a, b| b.meta.mtime_ms.cmp(&a.meta.mtime_ms));
+            }
+        } else if let Ok(mut stamps) = self.stamps.write() {
+            if stamps.is_empty() {
+                for (key, (_, stamp, _)) in &disk_files {
+                    stamps.insert(key.clone(), stamp.clone());
+                }
             }
         }
 
@@ -559,18 +641,24 @@ impl IndexStore {
         }
 
         let mut to_remove: Vec<String> = Vec::new();
-        let mut to_parse: Vec<PathBuf> = Vec::new();
+        let mut to_parse: Vec<(PathBuf, LiveFileStamp, String)> = Vec::new();
         for (_, p) in unique {
             if p.exists() && p.is_file() {
-                to_parse.push(p);
+                let stamp = compute_live_file_stamp(&p);
+                let sig = stamp.signature();
+                to_parse.push((p, stamp, sig));
             } else {
                 to_remove.push(p.to_string_lossy().to_string());
             }
         }
 
-        let parsed: Vec<ParsedPrgFile> = to_parse
+        let parsed: Vec<(ParsedPrgFile, LiveFileStamp, String)> = to_parse
             .par_iter()
-            .filter_map(|p| parse_prg_file(p).ok())
+            .filter_map(|(p, stamp, sig)| {
+                parse_prg_file(p)
+                    .ok()
+                    .map(|item| (item, stamp.clone(), sig.clone()))
+            })
             .collect();
 
         if parsed.is_empty() && to_remove.is_empty() {
@@ -585,20 +673,36 @@ impl IndexStore {
                 let _ = tx.execute("DELETE FROM blocks_fts WHERE file_path = ?1", params![rm]);
                 let _ = tx.execute("DELETE FROM files WHERE path = ?1", params![rm]);
             }
-            for p in &parsed {
-                Self::write_entry_tx(&tx, p)?;
+            for (p, _, sig) in &parsed {
+                Self::write_entry_tx(&tx, p, sig)?;
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
 
+        if let Ok(mut stamps) = self.stamps.write() {
+            for rm in &to_remove {
+                stamps.remove(&normalize_path_key(rm));
+            }
+            for (p, stamp, _) in &parsed {
+                stamps.insert(normalize_path_key(&p.meta.path), stamp.clone());
+            }
+        }
+        if let Ok(mut sigs) = self.stamp_sigs.write() {
+            for rm in &to_remove {
+                sigs.remove(&normalize_path_key(rm));
+            }
+            for (p, _, sig) in &parsed {
+                sigs.insert(normalize_path_key(&p.meta.path), sig.clone());
+            }
+        }
         if let Ok(mut mem) = self.memory.write() {
             let mut remove_keys: HashSet<String> =
                 to_remove.iter().map(|s| normalize_path_key(s)).collect();
-            for p in &parsed {
+            for (p, _, _) in &parsed {
                 remove_keys.insert(normalize_path_key(&p.meta.path));
             }
             mem.retain(|e| !remove_keys.contains(&normalize_path_key(&e.meta.path)));
-            for p in parsed {
+            for (p, _, _) in parsed {
                 mem.push(Self::parsed_to_entry(p));
             }
             mem.sort_by(|a, b| b.meta.mtime_ms.cmp(&a.meta.mtime_ms));
@@ -608,6 +712,55 @@ impl IndexStore {
             *ts = current_unix_ms();
         }
         Ok(true)
+    }
+
+    /// 极速轮询检测活跃 `.prg`（及已带 `-wal`/`-shm` 的文件）的实时 SQLite WAL/SHM 提交变化。
+    /// 不打开任何 SQLite 连接，通常 < 1 ms 完成。
+    pub fn check_live_wal_changes(&self) -> Result<bool, String> {
+        let candidates: Vec<(String, PathBuf)> = self
+            .memory
+            .read()
+            .map(|mem| {
+                mem.iter()
+                    .filter(|e| e.meta.source_kind == SourceKind::Active)
+                    .map(|e| {
+                        (
+                            normalize_path_key(&e.meta.path),
+                            PathBuf::from(&e.meta.path),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+
+        let mut changed: Vec<PathBuf> = Vec::new();
+        {
+            let stamps_guard = self.stamps.read().ok();
+            let sigs_guard = self.stamp_sigs.read().ok();
+            for (key, path) in candidates {
+                let current = compute_live_file_stamp(&path);
+                let is_changed = if let Some(prev) = stamps_guard.as_ref().and_then(|m| m.get(&key))
+                {
+                    *prev != current
+                } else if let Some(prev_sig) = sigs_guard.as_ref().and_then(|m| m.get(&key)) {
+                    *prev_sig != current.signature()
+                } else {
+                    true
+                };
+                if is_changed {
+                    changed.push(path);
+                }
+            }
+        }
+
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        self.sync_paths(&changed)
     }
 
     pub fn find_entry_by_path(&self, path: &str) -> Option<IndexedFileEntry> {

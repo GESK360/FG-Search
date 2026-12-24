@@ -4,12 +4,120 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use zip::ZipArchive;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveFileStamp {
+    pub prg_size: u64,
+    pub prg_mtime_ms: i64,
+    pub wal_size: u64,
+    pub wal_mtime_ms: i64,
+    pub shm_hdr: [u8; 48],
+    pub wal_hdr: [u8; 32],
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+impl LiveFileStamp {
+    pub fn signature(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            self.prg_size,
+            self.prg_mtime_ms,
+            self.wal_size,
+            self.wal_mtime_ms,
+            bytes_to_hex(&self.wal_hdr),
+            bytes_to_hex(&self.shm_hdr),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn effective_mtime_ms(&self) -> i64 {
+        self.prg_mtime_ms.max(self.wal_mtime_ms)
+    }
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn read_header_prefix<const N: usize>(path: &Path) -> [u8; N] {
+    let mut buf = [0u8; N];
+    if let Ok(mut f) = File::open(path) {
+        let _ = f.read(&mut buf);
+    }
+    buf
+}
+
+/// 零 SQLite 连接读取 `.prg` + `-wal` + `-shm` 头部指纹（< 0.05 ms），
+/// 可精确捕捉 Windows NTFS 上已打开 WAL 句柄的每次 SQLite 提交。
+pub fn compute_live_file_stamp(path: &Path) -> LiveFileStamp {
+    let (prg_size, prg_mtime_ms, _) = file_timestamps_and_size(path);
+    let wal_path = sidecar_path(path, "-wal");
+    let shm_path = sidecar_path(path, "-shm");
+
+    let (wal_size, wal_mtime_ms) = if wal_path.exists() {
+        let (ws, wm, _) = file_timestamps_and_size(&wal_path);
+        (ws, wm)
+    } else {
+        (0, 0)
+    };
+
+    let wal_hdr = if wal_size > 0 {
+        read_header_prefix::<32>(&wal_path)
+    } else {
+        [0u8; 32]
+    };
+
+    let shm_hdr = if shm_path.exists() {
+        read_header_prefix::<48>(&shm_path)
+    } else {
+        [0u8; 48]
+    };
+
+    LiveFileStamp {
+        prg_size,
+        prg_mtime_ms,
+        wal_size,
+        wal_mtime_ms,
+        shm_hdr,
+        wal_hdr,
+    }
+}
+
+fn build_immutable_sqlite_uri(path: &Path) -> String {
+    let mut raw = path.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = raw.strip_prefix("//?/") {
+        raw = stripped.to_string();
+    }
+    let mut encoded = String::with_capacity(raw.len() * 2);
+    for b in raw.as_bytes() {
+        let ch = *b as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~' | '/' | ':') {
+            encoded.push(ch);
+        } else {
+            encoded.push_str(&format!("%{:02X}", b));
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file:{encoded}?mode=ro&immutable=1")
+    } else {
+        format!("file:/{encoded}?mode=ro&immutable=1")
+    }
+}
 
 pub fn detect_format(path: &Path) -> Result<FormatKind, String> {
     let mut file = File::open(path).map_err(|e| format!("无法打开文件 {:?}: {e}", path))?;
@@ -118,13 +226,48 @@ fn parse_v3(
     mtime_ms: i64,
     ctime_ms: i64,
 ) -> Result<ParsedPrgFile, String> {
-    // 使用只读连接并发读取（兼容正在 Flux Graph 中打开并持有 WAL 的 v3 文件）
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("只读打开 v3 SQLite 失败 {:?}: {e}", path))?;
+    let wal_path = sidecar_path(path, "-wal");
+    let shm_path = sidecar_path(path, "-shm");
+    let wal_meta = std::fs::metadata(&wal_path).ok();
+    let wal_len = wal_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let wal_mtime_ms = wal_meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let has_active_sidecar = wal_len > 0 || shm_path.exists();
+
+    // 已关闭且无活跃 -wal/-shm 的文件使用 immutable=1 只读打开，防止产生多余边车文件；
+    // 正在 Flux Graph 中打开编辑的文件使用普通只读模式，实时读取 WAL 中的最新提交。
+    let conn = if !has_active_sidecar {
+        let uri = build_immutable_sqlite_uri(path);
+        match Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        ) {
+            Ok(c) => c,
+            Err(_) => Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("只读打开 v3 SQLite 失败 {:?}: {e}", path))?,
+        }
+    } else {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("只读打开 v3 SQLite 失败 {:?}: {e}", path))?
+    };
     let _ = conn.busy_timeout(Duration::from_millis(1500));
+
+    let max_entity_updated_at: i64 = conn
+        .query_row("SELECT COALESCE(MAX(updated_at), 0) FROM entities", [], |r| r.get(0))
+        .unwrap_or(0);
+    let effective_mtime_ms = mtime_ms.max(wal_mtime_ms).max(max_entity_updated_at);
 
     let mut doc_id: Option<String> = None;
     let mut format_version = "3.0.0".to_string();
@@ -463,7 +606,7 @@ fn parse_v3(
             format_kind: FormatKind::V3,
             source_kind,
             size_bytes,
-            mtime_ms,
+            mtime_ms: effective_mtime_ms,
             ctime_ms,
             entity_count,
             pen_stroke_count,

@@ -11,6 +11,7 @@ export const api = {
   getRoots: () => invoke<string[]>("get_roots"),
   setRoots: (roots: string[]) => invoke<IndexStatus>("set_roots", { roots }),
   triggerReindex: (full: boolean) => invoke<IndexStatus>("trigger_reindex", { full }),
+  checkLiveUpdates: () => invoke<boolean>("check_live_updates"),
   searchFiles: (query: SearchQuery) =>
     invoke<SearchFilesResponse>("search_files_cmd", { query }),
   getFilePreview: (path: string, query: SearchQuery) =>

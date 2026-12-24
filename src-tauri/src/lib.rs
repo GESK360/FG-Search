@@ -99,6 +99,23 @@ async fn trigger_reindex(
 }
 
 #[tauri::command]
+async fn check_live_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let store = state.store.clone();
+    let app_clone = app.clone();
+    let updated = tauri::async_runtime::spawn_blocking(move || store.check_live_wal_changes())
+        .await
+        .map_err(|e| e.to_string())??;
+    if updated {
+        let status = state.store.status();
+        let _ = app_clone.emit("index:updated", status);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
 async fn search_files_cmd(
     state: State<'_, AppState>,
     query: SearchQuery,
@@ -180,6 +197,7 @@ pub fn run() {
             get_roots,
             set_roots,
             trigger_reindex,
+            check_live_updates,
             search_files_cmd,
             get_file_preview,
             open_new_window,
@@ -476,6 +494,138 @@ mod tests {
 
         drop(mem);
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_live_wal_change_detection_without_prg_mtime_change() {
+        let dir = temp_path("live wal 中文");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prg = dir.join("live_note.prg");
+        let idx_dir = temp_path("live wal idx");
+        let _ = std::fs::remove_dir_all(&idx_dir);
+
+        // 保持写入连接打开（模拟 Flux Graph 正在编辑画布并持续提交至 WAL/SHM）
+        let writer = Connection::open(&prg).unwrap();
+        writer
+            .execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE entities (
+                    uuid TEXT PRIMARY KEY, kind TEXT NOT NULL, parent_section_uuid TEXT,
+                    text TEXT NOT NULL DEFAULT '', details_json TEXT NOT NULL DEFAULT '[]',
+                    details_plain TEXT NOT NULL DEFAULT '', x REAL NOT NULL DEFAULT 0,
+                    y REAL NOT NULL DEFAULT 0, w REAL NOT NULL DEFAULT 100, h REAL NOT NULL DEFAULT 50,
+                    props_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL, is_row INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE edges (
+                    uuid TEXT PRIMARY KEY, kind TEXT NOT NULL, source_uuid TEXT NOT NULL,
+                    target_uuid TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
+                    props_json TEXT NOT NULL DEFAULT '{}', sort_order INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE table_columns (
+                    id TEXT PRIMARY KEY, canonical_key TEXT NOT NULL, name TEXT NOT NULL,
+                    type TEXT NOT NULL, position INTEGER NOT NULL, config_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE cell_values (
+                    entity_uuid TEXT NOT NULL, col_id TEXT NOT NULL, canonical_key TEXT NOT NULL,
+                    val_type TEXT NOT NULL, val_text TEXT, val_num REAL, val_date TEXT, val_json TEXT
+                );
+                CREATE TABLE cell_multi_options (
+                    entity_uuid TEXT NOT NULL, col_id TEXT NOT NULL, option_id TEXT NOT NULL, option_name TEXT NOT NULL
+                );
+                INSERT INTO metadata VALUES ('docId', 'live-doc-1'), ('format_version', '3.0.0');
+                INSERT INTO entities VALUES ('n1', 'text', NULL, '初始内容甲', '[]', '', 0, 0, 100, 50, '{}', 1000, 1000, 1, 0);
+                ",
+            )
+            .unwrap();
+
+        let store = IndexStore::new(idx_dir.clone()).unwrap();
+        store.set_roots(vec![dir.to_string_lossy().to_string()]).unwrap();
+        store.sync_roots(true).unwrap();
+
+        {
+            let mem = store.memory.read().unwrap();
+            assert_eq!(search_files(&mem, &SearchQuery { query: "实时更新乙".into(), ..Default::default() }).total_files, 0);
+            assert_eq!(search_files(&mem, &SearchQuery { query: "初始内容甲".into(), ..Default::default() }).total_files, 1);
+        }
+
+        // 在不 checkpoint 主 .prg 文件的情况下直接写入新提交（仅变更 -wal/-shm）
+        writer
+            .execute(
+                "INSERT INTO entities VALUES ('n2', 'text', NULL, '实时更新乙', '[]', '画布新增详情丙', 0, 100, 100, 50, '{}', 2000, 9999999999999, 1, 1)",
+                [],
+            )
+            .unwrap();
+
+        // 验证 check_live_wal_changes 立即发现 WAL/SHM 指纹变化并同步
+        let updated = store.check_live_wal_changes().unwrap();
+        assert!(updated, "应当检测到活跃 WAL 提交变化");
+
+        {
+            let mem = store.memory.read().unwrap();
+            let q = SearchQuery { query: "实时更新乙".into(), ..Default::default() };
+            let hits = search_files(&mem, &q);
+            assert_eq!(hits.total_files, 1);
+            assert_eq!(hits.hits[0].file.mtime_ms, 9999999999999);
+            let entry = store.find_entry_by_path(&prg.to_string_lossy()).unwrap();
+            let preview = build_file_preview(&entry, &q).unwrap();
+            assert!(preview.blocks.iter().any(|b| b.content.contains("画布新增详情丙")));
+        }
+
+        // 再次调用应返回 false（无新提交）
+        assert!(!store.check_live_wal_changes().unwrap());
+
+        drop(writer);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&idx_dir);
+    }
+
+    #[test]
+    fn test_closed_v3_parse_does_not_create_sidecars() {
+        let dir = temp_path("closed immutable 中文");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prg = dir.join("history snapshot.prg");
+
+        {
+            let conn = Connection::open(&prg).unwrap();
+            conn.execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE entities (
+                    uuid TEXT PRIMARY KEY, kind TEXT NOT NULL, parent_section_uuid TEXT,
+                    text TEXT NOT NULL DEFAULT '', details_json TEXT NOT NULL DEFAULT '[]',
+                    details_plain TEXT NOT NULL DEFAULT '', x REAL NOT NULL DEFAULT 0,
+                    y REAL NOT NULL DEFAULT 0, w REAL NOT NULL DEFAULT 100, h REAL NOT NULL DEFAULT 50,
+                    props_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL, is_row INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO metadata VALUES ('docId', 'hist-1'), ('format_version', '3.0.0');
+                INSERT INTO entities VALUES ('h1', 'text', NULL, '历史快照节点', '[]', '', 0, 0, 100, 50, '{}', 1000, 2000, 1, 0);
+                ",
+            )
+            .unwrap();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
+        let wal = dir.join("history snapshot.prg-wal");
+        let shm = dir.join("history snapshot.prg-shm");
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(&shm);
+        assert!(!wal.exists() && !shm.exists());
+
+        let parsed = parse_prg_file(&prg).unwrap();
+        assert!(parsed.blocks.iter().any(|b| b.content == "历史快照节点"));
+        assert!(!wal.exists(), "只读打开已关闭文件不应创建 -wal");
+        assert!(!shm.exists(), "只读打开已关闭文件不应创建 -shm");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

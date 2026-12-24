@@ -51,6 +51,8 @@ export default function App() {
   const mainContainerRef = useRef<HTMLDivElement | null>(null);
   const rightPaneRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const lastQueryKeyRef = useRef<string>("");
+  const previewPathRef = useRef<string | null>(null);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
@@ -87,7 +89,7 @@ export default function App() {
 
   const [indexVersion, setIndexVersion] = useState(0);
 
-  // 初始化 + 监听后端实时索引更新
+  // 初始化 + 监听后端实时索引更新 + 窗口切回前台即时检测 WAL 变更
   useEffect(() => {
     void refreshStatusAndRoots();
     const unlistenPromise = listen<IndexStatus>("index:updated", (event) => {
@@ -95,15 +97,24 @@ export default function App() {
       setRoots(event.payload.indexedRoots);
       setIndexVersion((v) => v + 1);
     });
+    const onFocus = () => {
+      void api.checkLiveUpdates();
+    };
+    window.addEventListener("focus", onFocus);
     return () => {
+      window.removeEventListener("focus", onFocus);
       void unlistenPromise.then((fn) => fn());
     };
   }, [refreshStatusAndRoots]);
 
-  // 实时搜索（轻量防抖，中文输入更丝滑）
+  // 实时搜索（输入防抖 60ms；索引热更新时 0ms 立即刷新）
   useEffect(() => {
     let cancelled = false;
-    const timer = window.setTimeout(() => {
+    const queryKey = JSON.stringify(activeTab.query);
+    const isQueryChange = lastQueryKeyRef.current !== queryKey;
+    lastQueryKeyRef.current = queryKey;
+
+    const runSearch = () => {
       void api
         .searchFiles(activeTab.query)
         .then((res) => {
@@ -132,7 +143,15 @@ export default function App() {
         .catch((err) => {
           console.error("searchFiles error:", err);
         });
-    }, 60);
+    };
+
+    if (!isQueryChange) {
+      runSearch();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setTimeout(runSearch, 60);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -162,15 +181,19 @@ export default function App() {
   useEffect(() => {
     const path = activeTab.selectedPath;
     if (!path) {
+      previewPathRef.current = null;
       setPreview(null);
       return;
     }
     let cancelled = false;
-    setPreviewLoading(true);
+    if (previewPathRef.current !== path) {
+      setPreviewLoading(true);
+    }
     void api
       .getFilePreview(path, activeTab.query)
       .then((res) => {
         if (cancelled) return;
+        previewPathRef.current = res.file.path;
         setPreview(res);
         setPreviewLoading(false);
         updateActiveTab((t) => ({
@@ -518,7 +541,12 @@ export default function App() {
         <div className="tabular-nums flex shrink-0 items-center gap-2 text-slate-500">
           <span>耗时 {elapsedMs.toFixed(1)} ms</span>
           <span className="text-slate-300">|</span>
-          <span>实时监听中</span>
+          <span>
+            实时同步中
+            {indexStatus?.lastIndexedMs
+              ? ` · ${new Date(indexStatus.lastIndexedMs).toLocaleTimeString("zh-CN", { hour12: false })}`
+              : ""}
+          </span>
         </div>
       </div>
 
